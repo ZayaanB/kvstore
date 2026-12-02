@@ -61,6 +61,8 @@ def title(params, include_threads=True):
         parts.append(f"{params['mix_percent']['get']}% reads")
     if "write_batch_size" in params:
         parts.append(f"batch size {params['write_batch_size']}")
+    if "disk_read_contention" in params:
+        parts.append(f"SSTables ({params['disk_read_contention']})")
     if include_threads:
         parts.append(f"{params['threads']} worker(s)")
     return " · ".join(parts)

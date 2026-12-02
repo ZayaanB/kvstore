@@ -183,8 +183,13 @@ namespace kvstore {
             int fd_;
         };
 
-        Fd AcquireLock(const std::string& path) {
-            Fd fd(::open((path + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644));
+        Fd AcquireLock(const std::string& path, bool read_only = false) {
+            const auto lock_path = path + ".lock";
+            Fd fd(read_only ? ::open(lock_path.c_str(), O_RDONLY | O_CLOEXEC) :
+                             ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644));
+            if (read_only && fd < 0 && errno == ENOENT) {
+                fd = Fd(::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644));
+            }
             if (fd < 0 || ::flock(fd, LOCK_EX | LOCK_NB) != 0) {
                 throw std::runtime_error("KVStore: cannot lock database at '" + path + "'");
             }
@@ -310,7 +315,7 @@ namespace kvstore {
             return duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
         }
 
-        enum class RecordType : unsigned char { Set = 1, Delete = 2, SetTtl = 3 };
+        enum class RecordType : unsigned char { Set = 1, Delete = 2, SetTtl = 3, Batch = 4 };
         constexpr std::size_t kHeaderBytes = 25;
         constexpr std::size_t kChecksumBytes = 4;
         // Allow for the ordered-map node, two string objects and allocator overhead.
@@ -625,9 +630,10 @@ namespace kvstore {
         // Sequential reader shared by the legacy migration and the active shard WAL.
         template<class Apply>
         std::uint64_t Replay(int fd, bool legacy, Apply apply, Metrics* metrics = nullptr,
-                             bool repair = true) {
+                             bool repair = true, std::size_t shard_budget = 0) {
             const auto size = FileSize(fd);
             std::uint64_t offset = 0;
+            std::uint64_t batch_end = 0;
             const std::size_t header_bytes = legacy ? 9 : kHeaderBytes;
             const auto read = [&](char* bytes, std::size_t length) {
                 if (!ReadFully(fd, bytes, length)) Invalid("WAL changed during replay");
@@ -646,10 +652,33 @@ namespace kvstore {
                     }
                     if (header.type == RecordType::SetTtl) expiry_bytes = 8;
                 } else {
+                    if (static_cast<RecordType>(bytes[8]) == RecordType::Batch) {
+                        if (batch_end != 0) Invalid("nested WAL batch");
+                        constexpr auto frame_bytes = kHeaderBytes + kChecksumBytes;
+                        if (frame_bytes > size - offset) break;
+                        char checksum[kChecksumBytes];
+                        read(checksum, sizeof(checksum));
+                        if (Crc({bytes, kHeaderBytes}) != LoadLe<std::uint32_t>(checksum)) {
+                            if (repair && frame_bytes == size - offset) break;
+                            Invalid("WAL batch header checksum mismatch");
+                        }
+                        const auto payload = LoadLe<std::uint64_t>(bytes + 17);
+                        if (LoadLe<std::uint64_t>(bytes) != 0 || LoadLe<std::uint64_t>(bytes + 9) != 0 ||
+                            payload < 2 * frame_bytes || payload > shard_budget) {
+                            Invalid("invalid WAL batch header");
+                        }
+                        if (payload > size - offset - frame_bytes) break;
+                        offset += frame_bytes;
+                        batch_end = offset + payload;
+                        continue;
+                    }
                     header = DecodeHeader(bytes);
                 }
                 const auto record_bytes = header_bytes + header.key_length + header.value_length +
                                           expiry_bytes + kChecksumBytes;
+                if (batch_end != 0 && (record_bytes > batch_end - offset || header.type != RecordType::Set)) {
+                    Invalid("invalid record in WAL batch");
+                }
                 if (record_bytes > size - offset) break;
                 std::string key(header.key_length, '\0');
                 std::string value(header.value_length, '\0');
@@ -666,12 +695,14 @@ namespace kvstore {
                 }
                 read(bytes, kChecksumBytes);
                 if (crc.Value() != LoadLe<std::uint32_t>(bytes)) {
-                    if (!legacy && repair && record_bytes == size - offset) break;
+                    if (!legacy && repair && batch_end == 0 && record_bytes == size - offset) break;
                     Invalid("WAL checksum mismatch");
                 }
                 apply(header, std::move(key), std::move(value));
                 offset += record_bytes;
+                if (offset == batch_end) batch_end = 0;
             }
+            if (batch_end != 0) Invalid("incomplete record inside WAL batch");
             // Incomplete legacy tails are ignored without touching the source.
             if (!legacy && offset != size && (!repair || !TruncateFile(fd, static_cast<off_t>(offset)) ||
                                               !SyncWal(fd, false, metrics, WalSync::Recovery))) {
@@ -766,7 +797,9 @@ namespace kvstore {
 
         void Open(std::optional<std::size_t> requested_budget, bool repair = true) {
             ReadMetadata(requested_budget);
-            if (!SyncDirectory(path.c_str())) Invalid("could not sync database directory");
+            if ((repair || open_mode == OpenMode::Existing) && !SyncDirectory(path.c_str())) {
+                Invalid("could not sync database directory");
+            }
             for (std::size_t i = 0; i < shards.size(); ++i) {
                 auto& shard = shards[i];
                 shard.index = i;
@@ -785,9 +818,10 @@ namespace kvstore {
 
         void OpenOrCreate(std::optional<std::size_t> budget) {
             const auto parent = fs::path(path).parent_path();
+            const bool read_only = open_mode == OpenMode::ReadOnly;
             if (open_mode != OpenMode::Strict && !Exists(path)) Invalid("database directory does not exist");
-            PrepareParent(parent);
-            process_lock = AcquireLock(path);
+            if (!read_only) PrepareParent(parent);
+            process_lock = AcquireLock(path, read_only);
             if (Exists(path + ".wal")) Invalid("legacy WAL requires offline migration to a new path");
             if (!Exists(path)) {
                 if (open_mode != OpenMode::Strict) Invalid("database directory does not exist");
@@ -795,7 +829,7 @@ namespace kvstore {
                 Initialize(stage.Path(), budget.value_or(kDefaultMemtableBudget), metrics.get());
                 stage.Publish(path);
             }
-            Open(budget, open_mode != OpenMode::Existing);
+            Open(budget, !read_only && open_mode != OpenMode::Existing);
         }
 
         static std::string RestorePrefix(std::size_t index) {
@@ -898,7 +932,10 @@ namespace kvstore {
             }
             if (previous != shard.flushed) Invalid("sorted table sequence does not match manifest");
 
-            shard.wal = Fd(::open(shard.WalPath(shard.tables + 1).c_str(), O_RDWR | O_APPEND | O_CLOEXEC | O_NOFOLLOW));
+            const bool writable = repair || open_mode == OpenMode::Existing;
+            const auto wal_path = shard.WalPath(shard.tables + 1);
+            shard.wal = Fd(writable ? ::open(wal_path.c_str(), O_RDWR | O_APPEND | O_CLOEXEC | O_NOFOLLOW) :
+                                      ::open(wal_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
             shard.sequence = shard.flushed;
             const auto recovered_bytes = Replay(shard.wal, false, [&](const Header& header, std::string key, std::string value) {
                 if (header.sequence <= shard.sequence || header.sequence - shard.sequence != 1 ||
@@ -909,9 +946,10 @@ namespace kvstore {
                 shard.sequence = header.sequence;
                 shard.charged += header.Charge();
                 shard.pending.insert_or_assign(std::move(key), Entry{header, std::move(value)});
-            }, metrics.get(), repair);
+            }, metrics.get(), repair, shard_budget);
             if (metrics) shard.committed_wal_bytes.store(recovered_bytes, std::memory_order_relaxed);
 
+            if (!writable) return;
             // The manifest rename may have survived a process crash before its fsync.
             // Make its observed state durable before removing any obsolete names.
             if (!SyncDirectory(shard.directory.c_str())) Invalid("could not sync recovered shard");
@@ -1016,7 +1054,7 @@ namespace kvstore {
 
         template<class Key, class Value>
         bool Mutate(RecordType type, Key&& key, Value&& value, std::int64_t expiry) {
-            if (key.size() > kMaxKeyLen || value.size() > kMaxValueLen) return false;
+            if (open_mode == OpenMode::ReadOnly || key.size() > kMaxKeyLen || value.size() > kMaxValueLen) return false;
             std::lock_guard writer(write_mutex);
             auto& shard = shards[Index(key)];
             std::unique_lock lock(shard.mutex);
@@ -1052,6 +1090,7 @@ namespace kvstore {
 
         bool SetBatch(std::span<const KeyValue> entries) {
             if (entries.empty()) return true;
+            if (open_mode == OpenMode::ReadOnly) return false;
             if (entries.size() == 1) {
                 return Mutate(RecordType::Set, entries.front().key, entries.front().value, kNoExpiry);
             }
@@ -1078,7 +1117,14 @@ namespace kvstore {
 
             Memtable staged;
             std::string encoded;
-            encoded.reserve(bytes);
+            encoded.reserve(kHeaderBytes + kChecksumBytes + bytes);
+            char batch_header[kHeaderBytes], batch_checksum[kChecksumBytes];
+            StoreLe(batch_header, std::uint64_t{0});
+            batch_header[8] = static_cast<char>(RecordType::Batch);
+            StoreLe(batch_header + 9, std::uint64_t{0});
+            StoreLe(batch_header + 17, static_cast<std::uint64_t>(bytes));
+            StoreLe(batch_checksum, Crc({batch_header, sizeof(batch_header)}));
+            encoded.append(batch_header, sizeof(batch_header)).append(batch_checksum, sizeof(batch_checksum));
             auto sequence = shard.sequence;
             for (const auto& entry : entries) {
                 const auto header = SetHeader(++sequence, entry);
@@ -1180,6 +1226,7 @@ namespace kvstore {
         }
 
         bool Compact() {
+            if (open_mode == OpenMode::ReadOnly) return false;
             std::lock_guard writer(write_mutex);
             if (failed.load()) return false;
             for (const auto& shard : shards) if (shard.unavailable.load()) return false;
@@ -1405,6 +1452,7 @@ namespace kvstore {
     }
 
     void KVStore::Checkpoint(const std::string& destination_path) const {
+        if (engine_->open_mode == OpenMode::ReadOnly) Invalid("checkpoint requires a writable database");
         const auto destination = AbsoluteStorePath(destination_path);
         if (destination == engine_->path) Invalid("checkpoint requires a different destination");
         const auto parent = fs::path(destination).parent_path();
@@ -1426,6 +1474,7 @@ namespace kvstore {
         Engine validation(stage.Path());
         validation.Open(std::nullopt, false);
         engine_->CheckAll();
+        if (!SyncDirectory(stage.Path().c_str())) Invalid("could not sync checkpoint directory");
         stage.Publish(destination);
     }
 
@@ -1623,7 +1672,7 @@ namespace kvstore {
     }
 
     void KVStore::Rehash(const std::string& source_path, const std::string& destination_path) {
-        const KVStore source(source_path, {}, std::nullopt, OpenMode::Existing);
+        const KVStore source(source_path, {}, std::nullopt, OpenMode::ReadOnly);
         const auto budget = static_cast<std::size_t>(source.engine_->ReadMetadata()[3]);
         const auto destination = AbsoluteStorePath(destination_path);
         if (source.DatabasePath() == destination) Invalid("rehash requires a different destination");

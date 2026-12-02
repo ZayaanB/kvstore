@@ -1,6 +1,6 @@
 # KVStore architecture
 
-Keep the repository name `kvstore`. Its main job is to store and retrieve values by key. It is **embedded**, which means the C++ library runs inside the application on one machine. Recent writes stay in memory for quick reads, and the engine keeps data on disk so the database can grow beyond the write buffer. A fixed view of the data also feeds local MapReduce jobs and Spark-to-Iceberg analytics.
+KVStore is an **embedded** C++ library for storing and retrieving values by key. It runs inside the application on one machine. Recent writes stay in memory for quick reads, and the engine keeps data on disk so the database can grow beyond the write buffer. A fixed view of the data also feeds local MapReduce jobs and Spark-to-Iceberg analytics.
 
 ## System at a glance
 
@@ -23,7 +23,7 @@ flowchart LR
     Manifest --> Spark --> Iceberg["Iceberg table snapshots"]
 ```
 
-Both data-processing paths stream a snapshot, a view of the database at a single point in time. The embedded engine, CLI, and benchmark harness have no runtime dependency on the analytics or monitoring services.
+Both database-backed data-processing paths stream a snapshot, a view of the database at a single point in time. The standalone word-count and export commands acquire the database's exclusive process lock, so close the application or CLI before running them on the same database. An application that already owns the database can stream a snapshot through the C++ API while its writes wait. The embedded engine, CLI, and benchmark harness have no runtime dependency on the analytics or monitoring services.
 
 | Component | Entry point | Present behavior |
 | --- | --- | --- |
@@ -51,9 +51,9 @@ A lock file permits one open instance per database. Opening through a symbolic l
 ### Write and read paths
 
 1. **Make room.** The default write buffer is 16 MiB, split across 16 shards. If a write would overfill its shard's buffer, the engine first writes that buffer to a sorted disk file. A single oversized write can still take the normal write path and flush during the call.
-2. **Save the changes.** The engine appends an ordered record for each change to the WAL. Each record has a checksum, a value used to detect corruption. `Set()` requests one WAL sync per call. `SetBatch()` usually appends several records with one system call and one sync. A sync asks the operating system to make the log durable. The engine updates the buffer and reports success after the sync succeeds. If the append or sync fails, it tries to roll the WAL back to its prior size.
+2. **Save the changes.** The engine appends an ordered WAL record for each change. Each record has a checksum. `Set()` requests one WAL sync per call. A multi-entry `SetBatch()` prefixes the records with a checksummed header that declares their total length. It usually appends the whole batch with one system call and one sync. A sync asks the operating system to make the log durable. The engine updates the buffer after the sync succeeds. If the append or sync fails, it tries to roll the WAL back to its prior size.
 3. **Group batch writes by shard.** Use `ShardForKey()` first. A multi-entry batch must fit within that shard's share of the write buffer. A batch that spans shards or exceeds the limit returns `false` before logging any updates. If a key appears more than once, its last update wins.
-4. **Read the newest copy.** A single-key lookup checks the write buffer first, then the disk tables from newest to oldest. The disk lookup uses each table's key range and an index that records where blocks start. A delete marker or expired entry hides older values. The engine checks the on-disk records it uses to decide whether to return the value.
+4. **Read the newest copy.** A single-key lookup checks the write buffer first, then the disk tables from newest to oldest. The disk lookup uses each table's key range and an index that records where blocks start. KVStore verifies the checksum of a matching record before returning its value or honoring its delete marker or expiration. Keys examined to navigate the table can be read without verifying their record checksums.
 
 A global lock makes writes and flushes take turns. A write also holds its shard's lock so readers see a completed update or batch. Other shards can keep serving single-key reads. Disk lookups and scans share another lock, and the operating system can serve repeated disk reads from its cache.
 
@@ -63,7 +63,7 @@ A global lock makes writes and flushes take turns. A write also holds its shard'
 
 A **flush** turns a shard's write buffer into a sorted file. The engine syncs the new table and creates the next WAL, then saves those directory changes. It switches the manifest to the new files and syncs the directory again before removing the old WAL. If that last sync fails, the engine requires a reopen to learn which file set survived. An unacknowledged write can survive such a failure.
 
-On restart, the engine checks the active files and replays the WAL to rebuild recent writes. It can discard an incomplete final record or a final record with a bad checksum. Each batch uses the same record format as a single write, so an interrupted batch can leave some of its records on disk and recover partially. A bad final checksum can also discard an acknowledged record damaged after the sync. Length fields and block offsets have no separate checksums, so some corruption after startup can make a lookup miss a record or make recovery misread a record boundary. Crash durability depends on the filesystem and device honoring syncs.
+On restart, the engine checks the active files and replays the WAL to rebuild recent writes. Recovery discards a truncated batch at the end of the WAL and applies a complete batch only when its member records pass validation. A complete unacknowledged batch can survive a crash. Recovery can also discard an incomplete standalone record or a final standalone record with a bad checksum. A bad final checksum can therefore discard an acknowledged standalone record damaged after the sync. The engine still reads older WALs, whose batches were stored as independently replayable records. Older binaries reject active WALs that contain the new batch header. Length fields in standalone records and table block offsets have no separate checksums, so some corruption after startup can make a lookup miss a record or make recovery misread a record boundary. Crash durability depends on the filesystem and device honoring syncs.
 
 ### Compaction and snapshots
 
@@ -75,7 +75,9 @@ On restart, the engine checks the active files and replays the WAL to rebuild re
 
 In the default strict mode, a shard failure can stop the whole database. In **degraded mode**, the engine takes the damaged shard out of service. The healthy shards can still read and write individual keys. Requests to read a damaged shard report an error. Whole-database scans, counts, and snapshots require every shard.
 
-A **checkpoint** is a verified copy of the database at one point in time. It can be made through the C++ API while writes wait, or from the CLI after other processes close the database. To restore one shard, the engine verifies a replacement from a checkpoint of the same database and switches that shard to the replacement in one rename. Other shards keep their current data. The old shard files stay available for diagnosis. For databases using legacy routing, restore records the new format before switching the shard so an older binary refuses to open stale files.
+A **checkpoint** is a verified copy of the database at one point in time. It can be made through the C++ API while writes wait, or from the CLI after other processes close the database. Close both the database and the checkpoint before restoring a shard. The engine verifies a replacement from a checkpoint of the same database and switches to it with one pointer rename. Other shards keep their current data. The old shard files stay available for diagnosis. For databases using legacy routing, restore records the new format before switching the shard so an older binary refuses to open stale files.
+
+Snapshot, word-count, and rehash commands validate their source without repairing its WAL, retiring files, or flushing recovered rows. Their exclusive lock uses a sibling file, which the commands create if it is missing. If validation finds a torn WAL tail, open the database normally to recover it before retrying.
 
 After host loss, an operator can bring up the latest checkpoint on another host and redirect the application once the original host can no longer accept writes. Recovery reaches the point captured by that checkpoint.
 
@@ -108,11 +110,11 @@ The 95% read and 5% write comparison used a Release build, four threads, and 1,0
 | 500 | 1,221,288 | 1.92 µs | 12.32 ms |
 | 1,000 | 1,907,559 | 1.47 µs | 13.63 ms |
 
-This run used an Intel i9-13900H. The 1,000 preloaded keys fit in memory. Workers collect writes during the read loop and submit them in bursts. Write call latency starts when the batch is submitted and includes time waiting for locks and syncing the WAL. Throughput also includes time spent collecting the batch. The largest batch size produced 24 timed write calls, so its p99 reflects the slowest calls in a small sample.
+This historical run used an Intel i9-13900H. The archived JSON identifies a dirty checkout at configure time and predates atomic batch recovery. The 1,000 preloaded keys fit in memory. Workers collect writes during the read loop and submit them in bursts. Write call latency starts when the batch is submitted and includes time waiting for locks and syncing the WAL. Throughput also includes time spent collecting the batch. The largest batch size produced 24 timed write calls, so its p99 reflects the slowest calls in a small sample. [Archived results](../benchmarks/results/read-heavy-hot-shards)
 
 ### Reproduce the read-heavy benchmark
 
-Use a Release build and run the four configurations sequentially. Each uses the same hot keys, read/write ratio, and write-shard assignments.
+Use a Release build and run the four configurations sequentially to measure the same workload on the current implementation. Each uses the same hot keys, read/write ratio, and write-shard assignments.
 
 ```bash
 mkdir -p build/benchmarks/read-heavy-hot-shards
@@ -124,6 +126,21 @@ done
 ```
 
 The HTML report compares matching workload parameters and checks the host, compiler, build type, shard count, and telemetry settings before showing percentage changes. Benchmark JSON records the revision at configure time. Reconfigure after changing revisions and use matching compiler flags and test conditions.
+
+### Measure SSTable reads under contention
+
+Run the same point-read workload against preloaded SSTables with no maintenance, during a range scan, and during compaction.
+
+```bash
+mkdir -p build/benchmarks/disk-reads
+for contention in none scan compaction; do
+  ./build/kvstore_bench --workload read --distribution uniform --threads 4 \
+    --trials 5 --keys 1000 --read-ops 10000 --mode latency \
+    --disk-read-contention "$contention" --json "build/benchmarks/disk-reads/$contention.json" || break
+done
+```
+
+The benchmark flushes the read dataset before timing and leaves the OS page cache in place. All three runs start with an extra table in one shard so the timed compaction has files to merge. Compare the overall `get` p99 across runs. In the scan and compaction runs, also check the sample count and p99 for `get_during_maintenance`, which covers reads that start while maintenance is active.
 
 ### Monitoring
 
@@ -179,4 +196,4 @@ Run `./monitor` to start monitoring and open the browser launcher. The CLI can e
 
 ## Verification
 
-CTest covers batch append and sync failures, automatic compaction, recovery after interrupted merges and shard restore, isolation of damaged shards, snapshot consistency, routing, MapReduce, and the benchmark harness. Separate integration checks exercise [the Spark/Iceberg publisher](../lakehouse/README.md#run-locally) and [the monitoring stack](../README.md#manual-setup-and-docker-compose).
+CTest covers batch append and sync failures, recovery of complete and interrupted batches, preservation of source files, automatic compaction, recovery after interrupted merges and shard restore, isolation of damaged shards, snapshot consistency, routing, MapReduce, and the benchmark harness. Separate integration checks exercise [the Spark/Iceberg publisher](../lakehouse/README.md#run-locally) and [the monitoring stack](../README.md#manual-setup-and-docker-compose).

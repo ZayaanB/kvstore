@@ -109,6 +109,22 @@ with tempfile.TemporaryDirectory(prefix="kvstore-bench-test-") as root:
     mixed_args = ("--workload", "mixed", "--distribution", "hot", "--threads", "2",
                   "--ops", "140", "--trials", "1", "--mode", "latency",
                   "--read-percent", "95", "--engine-metrics", "on")
+    for contention, maintenance in (("none", None), ("scan", "range"), ("compaction", "compact")):
+        result, disk = run(root, "--workload", "read", "--distribution", "uniform", "--threads", "2",
+                           "--trials", "1", "--read-ops", "100", "--mode", "latency",
+                           "--disk-read-contention", contention, "--engine-metrics", "on")
+        assert result.returncode == 0, result.stderr
+        workload = disk["workloads"][0]
+        trial = workload["trials"][0]
+        assert workload["parameters"]["disk_read_contention"] == contention
+        assert trial["operations"]["get"]["latency"]["samples"] == 200
+        assert trial["resources"]["final_wal_bytes"] == 0
+        assert trial["operations"]["get_during_maintenance"]["latency"]["samples"] <= 200
+        if maintenance:
+            assert trial["operations"][maintenance]["ok"] == 1
+        if contention == "compaction":
+            assert trial["resources"]["compaction_bytes_processed"] > 0
+
     result, batched = run(root, *mixed_args, "--batch-size", "3")
     assert result.returncode == 0 and len(batched["workloads"]) == 1, result.stderr
     workload = batched["workloads"][0]

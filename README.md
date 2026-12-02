@@ -27,23 +27,27 @@ generation `n`, the active write-ahead log (WAL) is `(n+1).wal`.
 WAL and table records use little-endian sequence (8 bytes), operation (1 byte),
 key and value lengths (4 bytes each), and absolute expiry in Unix seconds
 (8 bytes, zero for no expiry), followed by key bytes, value bytes, and an IEEE
-CRC32 over the preceding bytes. Operation IDs are 1 for Set, 2 for Delete, and
-3 for Set with TTL. Keys and values are binary-safe and limited to 1 MiB and
+CRC32 over the preceding bytes. Row operation IDs are 1 for Set, 2 for Delete,
+and 3 for Set with TTL. Keys and values are binary-safe and limited to 1 MiB and
 256 MiB respectively. The newest record decides visibility, so deletes and
 expired values mask older values. Nonpositive TTLs expire immediately.
 
 Each write appends and syncs its shard WAL before applying the mutation to
 memory. Use `ShardForKey()` to group updates and `SetBatch()` to submit a
 batch for one shard with a single append sync. A multi-entry batch must fit
-that shard's write buffer. A crash before the call returns can leave some
-or all of the records recoverable.
+that shard's write buffer. A checksummed WAL header (operation ID 4) gives
+the byte length of the batch's records. Recovery replays the whole batch or
+discards its truncated tail. A crash before the call returns can leave a
+complete batch recoverable. Earlier databases remain readable. Older binaries
+reject an active WAL containing the new batch header.
 
 A flush syncs the sorted table and next WAL, syncs their directory
 entries, and publishes the manifest with a rename and directory sync. Only
 then can it unlink the covered WAL. Startup validates committed tables and
 ignores unpublished tables and retired WALs. It repairs an incomplete active
-WAL tail or a final record with a bad CRC. Invalid record headers, earlier CRC
-mismatches, missing committed files, and read errors fail startup.
+WAL tail or a final standalone record with a bad CRC. Invalid record headers,
+corrupt batch members, earlier CRC mismatches, missing committed files, and
+read errors fail startup in strict mode.
 
 A failed WAL append is rolled back and synced when possible. If rollback or
 manifest publication is uncertain, close and reopen the store before making
@@ -113,7 +117,9 @@ database using modulo routing into a new database using rendezvous hashing.
 ```
 
 Both commands validate the destination before making it available and preserve
-the source. Stop writes to the source before switching the application.
+the source data files. A command may create the source's sibling lock file if
+it is missing. If rehash finds a torn source WAL tail, open the source normally
+to recover it before retrying. Stop writes to the source before switching the application.
 Reconcile writes made to the destination before switching back. An interrupted
 migration may leave a `.kvstore-stage-*` directory beside the destination.
 
@@ -208,7 +214,10 @@ for writes and collect up to N updates per call. Set `--batch-size 1` to
 benchmark individual writes with the same shard assignment. Add
 `--distribution hot` to direct the workers' writes to the shards that hold the
 hot read keys.
-See the [current 95/5 results](docs/architecture.md#benchmarks-and-monitoring)
+For reads through SSTables, use `--workload read --disk-read-contention none`,
+`scan`, or `compaction`. See the [disk-read benchmark commands](docs/architecture.md#measure-sstable-reads-under-contention).
+
+See the [archived 95/5 results](docs/architecture.md#benchmarks-and-monitoring)
 and [reproduction command](docs/architecture.md#reproduce-the-read-heavy-benchmark).
 
 ## Local monitoring
