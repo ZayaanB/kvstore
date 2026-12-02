@@ -165,14 +165,15 @@ extern "C" ssize_t __wrap_write(int fd, const void* data, size_t len) {
                 errno = ENOSPC;
                 return -1;
             }
-            const auto* record = static_cast<const unsigned char*>(data);
+            constexpr std::size_t frame_bytes = 29;
+            const auto* record = static_cast<const unsigned char*>(data) + frame_bytes;
             const auto length_at = [&](unsigned offset) {
                 std::size_t length = 0;
                 for (unsigned i = 0; i < 4; ++i) length |= std::size_t{record[offset + i]} << (8 * i);
                 return length;
             };
-            // Leave exactly one complete record before failing the retry.
-            return __real_write(fd, data, std::min(len, 29 + length_at(9) + length_at(13)));
+            // Leave a frame and one complete member before failing the retry.
+            return __real_write(fd, data, std::min(len, frame_bytes + 29 + length_at(9) + length_at(13)));
         }
         if (f == Fault::PartialWrite || f == Fault::RollbackTruncate) {
             if (phase == 0) { phase = 1; return __real_write(fd, data, std::min(len, size_t{3})); }
@@ -357,18 +358,40 @@ void TestSetBatch() {
 
 void TestBatchAtBufferBoundary() {
     const auto path = Db("batch-at-boundary");
+    std::string wal;
     {
         // Three records of 256 charged bytes on a shard with a 512-byte budget.
         kvstore::KVStore store(path, {}, kvstore::kNumShards * 512);
         const std::string key = "key";
         const auto shard = store.ShardForKey(key);
-        const auto wal = store.WalPaths().at(shard);
+        const auto previous_wal = store.WalPaths().at(shard);
         Check(store.Set(key, std::string(61, 'a')), "could not seed buffer");
         const std::array batch{kvstore::KeyValue{key, std::string(61, 'b')},
                                kvstore::KeyValue{key, std::string(61, 'c')}};
         Check(store.SetBatch(batch), "batch that exactly fills the buffer failed");
-        Check(store.WalPaths().at(shard) != wal, "batch did not flush pending records first");
+        Check(store.WalPaths().at(shard) != previous_wal, "batch did not flush pending records first");
+        // Keep the full WAL active for the read-only open and rehash.
+        wal = store.WalPaths().at(shard);
     }
+    const auto staged = fs::path(wal).parent_path() / "MANIFEST.tmp";
+    std::ofstream(staged) << "unpublished manifest";
+    const auto wal_bytes = Bytes(wal);
+    const auto check_source = [&] {
+        Check(fs::exists(staged) && Bytes(wal) == wal_bytes &&
+              !fs::exists(fs::path(wal).parent_path() / "2.sst"), "source database changed");
+    };
+    {
+        kvstore::KVStore source(path, {}, std::nullopt, kvstore::OpenMode::ReadOnly);
+        Check(!source.Set("key", "changed") && !source.Compact(), "read-only store allowed a write");
+        auto snapshot = source.OpenSnapshot();
+        kvstore::SnapshotRow row;
+        Check(snapshot->Next(row) && row.value == std::string(61, 'c') && !snapshot->Next(row),
+              "read-only snapshot did not replay the full batch");
+        check_source();
+    }
+    check_source();
+    kvstore::KVStore::Rehash(path, Db("boundary-rehash"));
+    check_source();
     kvstore::KVStore reopened(path);
     Check(reopened.Get("key") == std::string(61, 'c'), "full batch could not replay");
     Check(reopened.Set("key", "later") && reopened.Get("key") == "later", "append after batch replay failed");
@@ -397,9 +420,11 @@ void TestUnacknowledgedBatchRecovery() {
         Check(::waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 77,
               "batch crash point was not reached");
         kvstore::KVStore store(path);
-        Check(store.Get(key) == "first", "complete WAL record did not replay after process exit");
+        Check(store.Get(key) == (fault_point == Fault::CrashBatchAfterSync ? "first" : "old"),
+              "recovery exposed a partial batch or lost a synced batch");
         Check(store.Get(second).has_value() == (fault_point == Fault::CrashBatchAfterSync),
               "batch recovery boundary was incorrect");
+        Check(store.Set(key, "after recovery"), "could not append after recovering a batch");
     }
 }
 void TestRecoveryFailures() {

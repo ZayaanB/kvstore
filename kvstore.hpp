@@ -25,7 +25,8 @@ struct KeyValue {
     std::string value;
 };
 
-enum class OpenMode { Strict, Degraded, Existing };
+// ReadOnly still takes the exclusive process lock and rejects torn WAL tails.
+enum class OpenMode { Strict, Degraded, Existing, ReadOnly };
 
 class ShardUnavailable : public std::runtime_error {
 public:
@@ -65,9 +66,10 @@ public:
     // I/O failures return false. Reads throw after an uncertain failure.
     // Degraded mode isolates the affected shard. Allocation errors can throw.
     bool Set(const std::string& key, const std::string& value);
-    // Groups ordinary Set records for one shard into one WAL append sync.
+    // Frames ordinary Set records for one shard in one WAL append sync.
     // A multi-entry batch must fit that shard's write-buffer budget.
-    // A crash before success can leave some or all records recoverable.
+    // Recovery applies the entire batch or none of it. A crash before success
+    // can still leave the entire batch recoverable.
     bool SetBatch(std::span<const KeyValue> entries);
     std::size_t ShardForKey(std::string_view key) const noexcept;
     bool SetWithTtl(const std::string& key, const std::string& value, std::int64_t ttl_seconds);

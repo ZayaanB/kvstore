@@ -3,6 +3,7 @@
 #include "benchmark_build.hpp"
 #include "benchmarks/stats.hpp"
 
+#include <atomic>
 #include <cerrno>
 #include <charconv>
 #include <cstdlib>
@@ -34,8 +35,9 @@ using Clock = std::chrono::steady_clock;
 using bench::Counts;
 using bench::Rate;
 
-enum Operation { Read, Write, Compact, Reopen, BatchWrite, OperationCount };
-constexpr std::array kOperations{"get", "set", "compact", "reopen", "set_batch"};
+enum Operation { Read, Write, Compact, Reopen, BatchWrite, Range, ReadDuringMaintenance, OperationCount };
+constexpr std::array kOperations{"get", "set", "compact", "reopen", "set_batch", "range",
+                                 "get_during_maintenance"};
 constexpr std::array<std::string_view, 5> kWorkloads{"read", "write", "mixed", "compaction", "reopen"};
 constexpr int kKeyBytes = 16;
 constexpr int kValueBytes = 64;
@@ -56,6 +58,7 @@ struct Options {
     std::vector<unsigned> threads{1, 2, 4, 8, 16};
     std::string workload;
     std::string distribution;
+    std::string disk_read_contention;
     std::string json;
     fs::path temp_root = fs::temp_directory_path();
 };
@@ -141,9 +144,20 @@ Request Next(std::mt19937& rng, const Options& options, Workload workload, std::
     return {write ? Write : Read, key, miss};
 }
 
+void Record(Counts& counts, Outcome outcome, bool latency, Clock::duration elapsed) {
+    if (outcome == Outcome::Ok) ++counts.ok;
+    else if (outcome == Outcome::Miss) ++counts.misses;
+    else ++counts.errors;
+    if (latency) {
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+        counts.latency.Add(static_cast<std::uint64_t>(ns));
+    }
+}
+
 template <class Action>
-Outcome Measure(Worker& worker, Operation operation, bool latency, Action action) {
-    auto& counts = worker.operations[operation];
+Outcome Measure(Worker& worker, Operation operation, bool latency, Action action,
+                const std::atomic<bool>* maintenance_active = nullptr) {
+    const bool during_maintenance = maintenance_active && maintenance_active->load(std::memory_order_relaxed);
     Clock::time_point start;
     Clock::time_point end;
     if (latency) start = Clock::now();
@@ -161,13 +175,8 @@ Outcome Measure(Worker& worker, Operation operation, bool latency, Action action
         if (latency) end = Clock::now();
         if (worker.error.empty()) worker.error = std::string(kOperations[operation]) + ": unknown exception";
     }
-    if (outcome == Outcome::Ok) ++counts.ok;
-    else if (outcome == Outcome::Miss) ++counts.misses;
-    else ++counts.errors;
-    if (latency) {
-        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
-        counts.latency.Add(static_cast<std::uint64_t>(ns));
-    }
+    Record(worker.operations[operation], outcome, latency, end - start);
+    if (during_maintenance) Record(worker.operations[ReadDuringMaintenance], outcome, latency, end - start);
     return outcome;
 }
 
@@ -199,14 +208,18 @@ std::optional<double> CpuSeconds() {
 void RunWorkers(kvstore::KVStore& store, const Options& options, Workload workload,
                 const std::vector<std::string>& keys, const std::string& value,
                 std::vector<bool>& written, Trial& trial) {
-    const bool compact = workload.name == "compaction";
+    const bool compact = workload.name == "compaction" || options.disk_read_contention == "compaction";
+    const bool scan = options.disk_read_contention == "scan";
+    const bool maintenance = compact || scan;
+    const bool measure_contention = maintenance && !options.disk_read_contention.empty();
+    std::atomic<bool> maintenance_active{false};
     const std::uint64_t minimum_ops = OpsPerWorker(options, workload);
     const auto workers = static_cast<std::ptrdiff_t>(workload.threads);
-    std::latch ready(workers + static_cast<int>(compact));
+    std::latch ready(workers + static_cast<int>(maintenance));
     std::latch start_gate(1);
-    std::latch compaction_start(workers + 1);
+    std::latch maintenance_start(workers + 1);
     bool cancelled = false; // published by start_gate
-    std::vector<Worker> results(workload.threads + static_cast<unsigned>(compact));
+    std::vector<Worker> results(workload.threads + static_cast<unsigned>(maintenance));
     std::array<std::vector<unsigned>, kvstore::kNumShards> keys_by_shard;
     std::vector<std::span<const unsigned>> shard_keys;
     if (options.batch_size != 0) {
@@ -241,8 +254,10 @@ void RunWorkers(kvstore::KVStore& store, const Options& options, Workload worklo
                 if (!wait_for_start()) return;
                 const auto shard = write_keys(id);
                 for (; result.iterations < minimum_ops; ++result.iterations) {
-                    // Release the compactor and the first timed writes together.
-                    if (compact && result.iterations == 4) compaction_start.arrive_and_wait();
+                    // Start maintenance alongside point traffic, even in very short read trials.
+                    if (maintenance && result.iterations == std::min<std::uint64_t>(4, minimum_ops - 1)) {
+                        maintenance_start.arrive_and_wait();
+                    }
                     const auto request = Next(rng, options, workload, result.iterations, shard);
                     if (request.operation == Write && options.batch_size > 1) {
                         try {
@@ -261,23 +276,26 @@ void RunWorkers(kvstore::KVStore& store, const Options& options, Workload worklo
                         const auto read = store.Get(request.miss ? keys.back() : keys[request.key]);
                         if (request.miss) return read ? Outcome::Error : Outcome::Miss;
                         return read ? Outcome::Ok : Outcome::Error;
-                    });
+                    }, measure_contention ? &maintenance_active : nullptr);
                 }
                 if (!batch.empty()) SubmitBatch(store, result, options.latency, batch);
                 result.end = Clock::now();
             });
         }
-        if (compact) {
+        if (maintenance) {
             threads.emplace_back([&] {
                 if (!wait_for_start()) return;
-                compaction_start.arrive_and_wait();
+                if (measure_contention) maintenance_active.store(true, std::memory_order_relaxed);
+                maintenance_start.arrive_and_wait();
                 auto& result = results.back();
-                const auto compact_start = Clock::now();
-                Measure(result, Compact, options.latency, [&] {
-                    return store.Compact() ? Outcome::Ok : Outcome::Error;
+                const auto started = Clock::now();
+                Measure(result, compact ? Compact : Range, options.latency, [&] {
+                    const bool ok = compact ? store.Compact() : store.Items().size() == options.keys;
+                    return ok ? Outcome::Ok : Outcome::Error;
                 });
+                if (measure_contention) maintenance_active.store(false, std::memory_order_relaxed);
                 result.end = Clock::now();
-                result.maintenance_seconds = Seconds(result.end - compact_start);
+                result.maintenance_seconds = Seconds(result.end - started);
             });
         }
     } catch (...) {
@@ -301,7 +319,7 @@ void RunWorkers(kvstore::KVStore& store, const Options& options, Workload worklo
         }
     }
     trial.seconds = Seconds(end - start);
-    if (compact) trial.maintenance_seconds = results.back().maintenance_seconds;
+    if (maintenance) trial.maintenance_seconds = results.back().maintenance_seconds;
 
     if (trial.errors.empty() && workload.name != "read") {
         for (unsigned id = 0; id < workload.threads; ++id) {
@@ -320,7 +338,10 @@ Trial RunTrial(const Options& options, Workload workload) {
         const TempDb db(options.temp_root);
         const auto path = (db.directory / "store").string();
         auto metrics = options.engine_metrics ? std::make_shared<kvstore::Metrics>() : nullptr;
-        auto store = std::make_unique<kvstore::KVStore>(path, metrics);
+        constexpr std::size_t disk_shard_budget = 16u << 10;
+        const bool disk_reads = !options.disk_read_contention.empty();
+        const auto budget = disk_reads ? disk_shard_budget * kvstore::kNumShards : kvstore::kDefaultMemtableBudget;
+        auto store = std::make_unique<kvstore::KVStore>(path, metrics, budget);
         auto keys = std::vector<std::string>{};
         keys.reserve(options.keys + 1);
         const std::string initial(kValueBytes, 'a');
@@ -343,6 +364,15 @@ Trial RunTrial(const Options& options, Workload workload) {
             }
         }
         for (auto& batch : seed_batches) seed_batch(batch);
+        if (disk_reads) {
+            if (!store->Compact()) throw std::runtime_error("failed to flush disk-read dataset");
+            // All three scenarios start with the same extra table available for compaction.
+            std::string key = "maintenance";
+            while (store->ShardForKey(key) != store->ShardForKey(keys.front())) key += 'x';
+            if (!store->SetWithTtl(key, std::string(disk_shard_budget, 'x'), 0)) {
+                throw std::runtime_error("failed to prepare disk-read compaction");
+            }
+        }
         std::vector<bool> written(options.keys);
         std::mt19937 rng(options.seed);
         for (unsigned i = 0; i < options.warmup; ++i) {
@@ -469,7 +499,8 @@ void TrialJson(std::ostream& out, const Trial& trial, unsigned number) {
     out << "{\"trial\":" << number << ",\"duration_seconds\":" << trial.seconds
         << ",\"passed\":" << (trial.errors.empty() ? "true" : "false") << ',';
     Primary(trial.operations).Json(out, trial.seconds);
-    out << ",\"failed_operations\":" << Primary(trial.operations).errors + trial.operations[Compact].errors;
+    out << ",\"failed_operations\":" << Primary(trial.operations).errors +
+        trial.operations[Compact].errors + trial.operations[Range].errors;
     out << ",\"maintenance_seconds\":";
     OptionalNumber(out, trial.maintenance_seconds);
     out << ",\"operations\":";
@@ -506,7 +537,7 @@ void TrialJson(std::ostream& out, const Trial& trial, unsigned number) {
 
 void ParametersJson(std::ostream& out, const Options& options, Workload workload) {
     const bool reopen = workload.name == "reopen";
-    const bool compact = workload.name == "compaction";
+    const bool compact = workload.name == "compaction" || options.disk_read_contention == "compaction";
     const unsigned get = reopen || workload.name == "write" ? 0 :
         workload.name == "read" ? 100 : workload.name == "mixed" ? options.read_percent : 80;
     const unsigned set = reopen ? 0 : 100 - get;
@@ -533,8 +564,14 @@ void ParametersJson(std::ostream& out, const Options& options, Workload workload
         << ",\"reopen\":" << (reopen ? 100 : 0) << '}'
         << ",\"expected_read_miss_fraction\":" << (get ? "0.0625" : "0")
         << ",\"cache_conditions\":";
-    Quote(out, reopen ? "reopen after population; no OS cache eviction"
-                      : "prepopulated store; no OS cache eviction");
+    if (options.disk_read_contention.empty()) {
+        Quote(out, reopen ? "reopen after population; no OS cache eviction"
+                          : "prepopulated store; no OS cache eviction");
+    } else {
+        Quote(out, "preloaded SSTables; no OS cache eviction");
+        out << ",\"disk_read_contention\":";
+        Quote(out, options.disk_read_contention);
+    }
     out << ",\"load_model\":\"closed-loop\",\"durability\":";
     Quote(out, options.batch_size > 1 ? "fdatasync-per-batch" : "fdatasync-per-write");
 }
@@ -692,6 +729,12 @@ Options Parse(int argc, char** argv) {
         else if (flag == "--hot-keys") options.hot_keys = Number(value, 1, 10'000'000);
         else if (flag == "--read-percent") options.read_percent = Number(value, 1, 99);
         else if (flag == "--batch-size") options.batch_size = Number(value, 1, 1'000);
+        else if (flag == "--disk-read-contention") {
+            if (value != "none" && value != "scan" && value != "compaction") {
+                throw std::invalid_argument("unknown disk-read contention");
+            }
+            options.disk_read_contention = value;
+        }
         else if (flag == "--distribution") {
             if (value != "uniform" && value != "hot" && value != "both") {
                 throw std::invalid_argument("unknown key distribution");
@@ -722,6 +765,9 @@ Options Parse(int argc, char** argv) {
     }
     if (options.batch_size != 0 && options.workload != "mixed") {
         throw std::invalid_argument("--batch-size requires --workload mixed");
+    }
+    if (!options.disk_read_contention.empty() && options.workload != "read") {
+        throw std::invalid_argument("--disk-read-contention requires --workload read");
     }
     const bool includes_mixed = options.workload.empty() || options.workload == "mixed";
     if (includes_mixed && static_cast<std::uint64_t>(options.ops) * (100 - options.read_percent) < 100) {
@@ -761,7 +807,8 @@ int main(int argc, char** argv) {
                      "       [--engine-metrics on|off] [--trials N] [--threads N[,N...]] [--seed N] [--keys N]\n"
                      "       [--hot-keys N] [--ops N] [--read-ops N] [--warmup N] [--temp-root DIR]\n"
                      "       [--workload read|write|mixed|compaction|reopen] [--distribution uniform|hot|both]\n"
-                     "       [--read-percent N] [--batch-size N (mixed only)]\n";
+                     "       [--read-percent N] [--batch-size N (mixed only)]\n"
+                     "       [--disk-read-contention none|scan|compaction (read only)]\n";
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--self-test") {

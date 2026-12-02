@@ -11,7 +11,7 @@ namespace mr = kvstore::mapreduce;
 class DatabaseCursor final : public mr::SnapshotCursor {
 public:
     DatabaseCursor(const std::string& path, const std::filesystem::path& destination)
-        : store_(path, {}, std::nullopt, kvstore::OpenMode::Existing) {
+        : store_(path, {}, std::nullopt, kvstore::OpenMode::ReadOnly) {
         namespace fs = std::filesystem;
         const auto database = fs::canonical(store_.DatabasePath());
         const auto output = fs::absolute(destination);

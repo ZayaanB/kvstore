@@ -34,7 +34,7 @@ namespace {
     }
 
     void WriteSnapshot(const std::string& path) {
-        const kvstore::KVStore store(path, {}, std::nullopt, kvstore::OpenMode::Existing);
+        const kvstore::KVStore store(path, {}, std::nullopt, kvstore::OpenMode::ReadOnly);
         auto snapshot = store.OpenSnapshot();
         std::cout.exceptions(std::ios::failbit | std::ios::badbit);
         std::cout.write("KVSNAP01", 8);
